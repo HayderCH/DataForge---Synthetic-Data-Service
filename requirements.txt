@@ -1,0 +1,16 @@
+# DataForge Yelp Review Generation Platform
+# Requirements for API and Dashboard
+
+# API Dependencies
+fastapi>=0.100.0
+uvicorn[standard]>=0.20.0
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+
+# Dashboard Dependencies
+streamlit>=1.20.0
+plotly>=5.0.0
+requests>=2.25.0
+
+# Core Dependencies (already in project)
+# torch, transformers, datasets, etc. - see existing requirements
