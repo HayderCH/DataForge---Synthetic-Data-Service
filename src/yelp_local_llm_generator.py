@@ -30,14 +30,515 @@ from typing import List, Dict, Optional, Union
 from pathlib import Path
 import logging
 import random
+import time
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+class OptimizedLocalYelpLLMGenerator:
+    """
+    Optimized Local LLM generator with GPU batching and model caching.
+
+    Features:
+    - Persistent model loading (no reloads)
+    - GPU batch processing for multiple prompts
+    - Memory optimization for RTX 4060
+    - Performance monitoring
+    """
+
+    # Class-level model cache
+    _model_cache = {}
+    _tokenizer_cache = {}
+    _pipeline_cache = {}
+
+    def __init__(
+        self,
+        model_name: str = "phi-2",
+        device: str = "auto",
+        max_memory: Dict[str, str] = None,
+        enable_caching: bool = True,
+        dynamic_batch_sizing: bool = True,
+    ):
+        """
+        Initialize the optimized generator.
+
+        Args:
+            model_name: Model to use (phi-2, gemma-2b, distilgpt2, dialogpt-small)
+            device: Device to run on (auto, cuda, cpu)
+            max_memory: Memory limits per device
+            enable_caching: Whether to use class-level model caching
+            dynamic_batch_sizing: Whether to dynamically adjust batch size based on VRAM
+        """
+        self.model_name = model_name
+        self.enable_caching = enable_caching
+        self.dynamic_batch_sizing = dynamic_batch_sizing
+
+        # RTX 4060 optimized memory settings
+        if max_memory is None:
+            max_memory = {
+                0: "8GB",  # RTX 4060 VRAM
+                "cpu": "8GB",  # System RAM for offloading
+            }
+
+        self.max_memory = max_memory
+
+        # Set device
+        if device == "auto":
+            self.device = 0 if torch.cuda.is_available() else "cpu"
+        else:
+            self.device = device
+
+        # Memory optimization settings
+        self.memory_preallocated = False
+        self.optimal_batch_size = 8  # Default, will be updated dynamically
+
+        # Performance tracking
+        self.generation_count = 0
+        self.total_generation_time = 0.0
+        self.average_generation_time = 0.0
+
+        # Lazy initialization
+        self._initialized = False
+
+    def _get_available_vram_gb(self) -> float:
+        """Get available VRAM in GB."""
+        if not torch.cuda.is_available():
+            return 0.0
+
+        try:
+            # Get total and used memory
+            total_memory = torch.cuda.get_device_properties(0).total_memory
+            reserved_memory = torch.cuda.memory_reserved(0)
+            allocated_memory = torch.cuda.memory_allocated(0)
+
+            # Available memory (leave some buffer)
+            available_memory = total_memory - max(reserved_memory, allocated_memory)
+            available_gb = available_memory / (1024**3)
+
+            # Reserve 1GB buffer for stability
+            return max(0.0, available_gb - 1.0)
+        except Exception as e:
+            logger.warning(f"Could not get VRAM info: {e}")
+            return 6.0  # Conservative default for RTX 4060
+
+    def _calculate_optimal_batch_size(self, max_new_tokens: int = 120) -> int:
+        """
+        Calculate optimal batch size based on available VRAM and model requirements.
+
+        Args:
+            max_new_tokens: Maximum tokens to generate per prompt
+
+        Returns:
+            Optimal batch size for current memory conditions
+        """
+        if not self.dynamic_batch_sizing:
+            return 16  # Default conservative size
+
+        available_vram_gb = self._get_available_vram_gb()
+
+        # Estimate memory per prompt (rough calculation for Phi-2)
+        # Base model: ~4GB in 4-bit
+        # Per token generation: ~0.5-1GB additional for KV cache
+        # Per prompt: ~50-100MB for input processing
+
+        # Conservative estimate: ~200MB per prompt for generation
+        memory_per_prompt_mb = 200
+
+        # Calculate max batch size based on available memory
+        max_batch_by_memory = int((available_vram_gb * 1024) / memory_per_prompt_mb)
+
+        # Apply constraints
+        optimal_batch = min(
+            max_batch_by_memory,
+            64,  # Hard upper limit for stability
+            max(1, int(available_vram_gb * 8)),  # Scale with available VRAM
+        )
+
+        logger.info(
+            f"📊 VRAM: {available_vram_gb:.1f}GB available, "
+            f"Optimal batch size: {optimal_batch}"
+        )
+
+        return optimal_batch
+
+    def _preallocate_memory(self):
+        """Pre-allocate memory for consistent performance."""
+        if self.memory_preallocated or not torch.cuda.is_available():
+            return
+
+        try:
+            # Warm up GPU memory
+            logger.info("🔥 Pre-allocating GPU memory for optimal performance...")
+
+            # Allocate a small tensor to initialize CUDA context
+            test_tensor = torch.zeros((1, 1), device=self.device)
+            del test_tensor
+
+            # Clear any cached allocations
+            torch.cuda.empty_cache()
+
+            # Pre-allocate some memory for stability
+            if hasattr(self, "pipeline") and self.pipeline.model:
+                # Move model to GPU if not already there
+                self.pipeline.model.to(self.device)
+
+                # Do a small forward pass to initialize kernels
+                with torch.no_grad():
+                    dummy_input = torch.randint(
+                        0, self.tokenizer.vocab_size, (1, 10), device=self.device
+                    )
+                    self.pipeline.model(dummy_input)
+
+            self.memory_preallocated = True
+            logger.info("✅ Memory pre-allocation complete")
+
+        except Exception as e:
+            logger.warning(f"Memory pre-allocation failed: {e}")
+            self.memory_preallocated = False
+
+    def _initialize_model(self):
+        """Initialize model with caching."""
+        if self._initialized:
+            return
+
+        cache_key = f"{self.model_name}_{self.device}"
+
+        try:
+            if self.enable_caching and cache_key in self._model_cache:
+                logger.info(f"🔄 Using cached {self.model_name} model")
+                self.tokenizer = self._tokenizer_cache[cache_key]
+                self.pipeline = self._pipeline_cache[cache_key]
+            else:
+                logger.info(f"🚀 Loading {self.model_name} with 4-bit quantization...")
+
+                # 4-bit quantization config for RTX 4060
+                quantization_config = BitsAndBytesConfig(
+                    load_in_4bit=True,
+                    bnb_4bit_compute_dtype=torch.float16,
+                    bnb_4bit_use_double_quant=True,
+                    bnb_4bit_quant_type="nf4",
+                )
+
+                # Load tokenizer
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    self.model_name, trust_remote_code=True
+                )
+
+                # Add padding token if missing
+                if self.tokenizer.pad_token is None:
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+
+                # Load model with quantization
+                model = AutoModelForCausalLM.from_pretrained(
+                    self.model_name,
+                    quantization_config=quantization_config,
+                    device_map="auto",
+                    max_memory=self.max_memory,
+                    trust_remote_code=True,
+                    torch_dtype=torch.float16,
+                )
+
+                # Create optimized pipeline for batching
+                self.pipeline = pipeline(
+                    "text-generation",
+                    model=model,
+                    tokenizer=self.tokenizer,
+                    max_new_tokens=150,
+                    temperature=0.7,
+                    top_p=0.9,
+                    do_sample=True,
+                    pad_token_id=self.tokenizer.eos_token_id,
+                    return_full_text=False,
+                    batch_size=8,  # Enable batching
+                )
+
+                # Cache the model if enabled
+                if self.enable_caching:
+                    self._model_cache[cache_key] = model
+                    self._tokenizer_cache[cache_key] = self.tokenizer
+                    self._pipeline_cache[cache_key] = self.pipeline
+                    logger.info(f"💾 Cached {self.model_name} model for future use")
+
+                # Pre-allocate memory for optimal performance
+                self._preallocate_memory()
+
+                # Calculate optimal batch size for current memory conditions
+                self.optimal_batch_size = self._calculate_optimal_batch_size()
+
+                logger.info(
+                    f"✅ {self.model_name} loaded and optimized (batch_size: {self.optimal_batch_size})"
+                )
+
+            self._initialized = True
+
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize {self.model_name}: {e}")
+            raise
+
+    def generate_batch_gpu(
+        self,
+        prompts: List[str],
+        max_new_tokens: int = 120,
+        batch_size: int = None,
+    ) -> List[str]:
+        """
+        Generate reviews using direct GPU batching with dynamic memory optimization.
+
+        Args:
+            prompts: List of prompts to generate from
+            max_new_tokens: Maximum tokens per generation
+            batch_size: Batch size for GPU processing (None = auto-calculate)
+
+        Returns:
+            List of generated review texts
+        """
+        self._initialize_model()
+
+        # Use dynamic batch sizing if not specified
+        if batch_size is None:
+            batch_size = self.optimal_batch_size
+
+        # Adjust batch size based on prompt count
+        effective_batch_size = min(batch_size, len(prompts))
+
+        start_time = time.time()
+        results = []
+
+        try:
+            # Use direct model access for better batching performance
+            model = self.pipeline.model
+            tokenizer = self.tokenizer
+
+            # Process prompts in optimized batches
+            logger.info(
+                f"🚀 Processing {len(prompts)} prompts in GPU batches "
+                f"(size: {effective_batch_size})"
+            )
+
+            for i in range(0, len(prompts), effective_batch_size):
+                batch_prompts = prompts[i : i + effective_batch_size]
+
+                # Tokenize batch
+                inputs = tokenizer(
+                    batch_prompts,
+                    return_tensors="pt",
+                    padding=True,
+                    truncation=True,
+                    max_length=512,
+                ).to(self.device)
+
+                # Generate batch
+                with torch.no_grad():
+                    generated_ids = model.generate(
+                        **inputs,
+                        max_new_tokens=max_new_tokens,
+                        temperature=0.7,
+                        top_p=0.9,
+                        do_sample=True,
+                        pad_token_id=tokenizer.eos_token_id,
+                        num_return_sequences=1,
+                        use_cache=True,
+                    )
+
+                # Decode batch
+                batch_texts = tokenizer.batch_decode(
+                    generated_ids[:, inputs["input_ids"].shape[1] :],
+                    skip_special_tokens=True,
+                )
+
+                # Clean and collect results
+                for text in batch_texts:
+                    cleaned_text = self._clean_generated_text(text)
+                    results.append(cleaned_text)
+
+            # Update performance metrics
+            generation_time = time.time() - start_time
+            self.generation_count += len(prompts)
+            self.total_generation_time += generation_time
+            self.average_generation_time = (
+                self.total_generation_time / self.generation_count
+            )
+
+            logger.info(
+                f"⚡ GPU batched {len(prompts)} reviews in {generation_time:.2f}s "
+                f"({len(prompts)/generation_time:.2f} reviews/sec, batch_size: {effective_batch_size})"
+            )
+
+            return results
+
+        except Exception as e:
+            logger.error(f"GPU batch generation failed: {e}")
+            # Fallback to individual generation
+            return self._generate_fallback(prompts, max_new_tokens)
+
+    def get_memory_stats(self) -> Dict[str, float]:
+        """Get current memory usage statistics."""
+        stats = {
+            "available_vram_gb": self._get_available_vram_gb(),
+            "optimal_batch_size": self.optimal_batch_size,
+            "memory_preallocated": self.memory_preallocated,
+        }
+
+        if torch.cuda.is_available():
+            stats.update(
+                {
+                    "total_vram_gb": torch.cuda.get_device_properties(0).total_memory
+                    / (1024**3),
+                    "reserved_vram_gb": torch.cuda.memory_reserved(0) / (1024**3),
+                    "allocated_vram_gb": torch.cuda.memory_allocated(0) / (1024**3),
+                }
+            )
+
+        return stats
+
+    def get_performance_stats(self) -> Dict[str, float]:
+        """Get performance and memory statistics."""
+        stats = {
+            "generation_count": self.generation_count,
+            "total_generation_time": self.total_generation_time,
+            "average_generation_time": self.average_generation_time,
+            "average_reviews_per_second": (
+                self.generation_count / self.total_generation_time
+                if self.total_generation_time > 0
+                else 0.0
+            ),
+            "optimal_batch_size": self.optimal_batch_size,
+            "memory_preallocated": self.memory_preallocated,
+            "available_vram_gb": self._get_available_vram_gb(),
+        }
+
+        if torch.cuda.is_available():
+            stats.update(
+                {
+                    "total_vram_gb": torch.cuda.get_device_properties(0).total_memory
+                    / (1024**3),
+                    "reserved_vram_gb": torch.cuda.memory_reserved(0) / (1024**3),
+                    "allocated_vram_gb": torch.cuda.memory_allocated(0) / (1024**3),
+                }
+            )
+
+        return stats
+
+    def _generate_fallback(self, prompts: List[str], max_new_tokens: int) -> List[str]:
+        """Fallback generation for individual prompts."""
+        results = []
+        for prompt in prompts:
+            try:
+                outputs = self.pipeline(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    num_return_sequences=1,
+                    truncation=True,
+                )
+                review_text = outputs[0]["generated_text"].strip()
+                review_text = self._clean_generated_text(review_text)
+                results.append(review_text)
+            except Exception as e:
+                logger.warning(f"Failed to generate for prompt: {e}")
+                results.append("Error generating review.")
+
+        return results
+
+    def _clean_generated_text(self, text: str) -> str:
+        """Clean up the generated text to make it more review-like."""
+        # Remove common artifacts
+        text = text.strip()
+
+        # Remove incomplete sentences at the end
+        sentences = text.split(".")
+        if len(sentences) > 1 and len(sentences[-1].strip()) < 10:
+            sentences = sentences[:-1]
+            text = ".".join(sentences) + "."
+
+        # Capitalize first letter
+        if text:
+            text = text[0].upper() + text[1:]
+
+        # Ensure it ends with punctuation
+        if text and not text.endswith((".", "!", "?")):
+            text += "."
+
+        return text
+
+    def get_performance_stats(self) -> Dict[str, float]:
+        """Get current performance statistics."""
+        return {
+            "total_generations": self.generation_count,
+            "total_time_seconds": self.total_generation_time,
+            "average_time_per_review": self.average_generation_time,
+            "reviews_per_second": (
+                self.generation_count / self.total_generation_time
+                if self.total_generation_time > 0
+                else 0
+            ),
+        }
+
+    @classmethod
+    def clear_cache(cls):
+        """Clear the model cache to free memory."""
+        cls._model_cache.clear()
+        cls._tokenizer_cache.clear()
+        cls._pipeline_cache.clear()
+
+        # Force garbage collection
+        import gc
+
+        gc.collect()
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        logger.info("🧹 Model cache cleared")
+
+
 class LocalYelpLLMGenerator:
     """
     Local LLM generator optimized for RTX 4060 hardware constraints.
+
+    Uses 4-bit quantization to fit models within 8GB VRAM limit.
+    """
+
+    # RTX 4060 Compatible Models (tested for ~12-14GB total memory)
+    SUPPORTED_MODELS = {
+        "phi-2": {
+            "model_id": "microsoft/phi-2",
+            "size": "2.7B",
+            "memory_4bit": "~4GB",
+            "quality": "High",
+            "speed": "Medium",
+            "description": "Best quality for review generation",
+        },
+        "gemma-2b": {
+            "model_id": "google/gemma-2b",
+            "size": "2B",
+            "memory_4bit": "~2GB",
+            "quality": "Good",
+            "speed": "Fast",
+            "description": "Balanced quality and speed",
+        },
+        "distilgpt2": {
+            "model_id": "distilgpt2",
+            "size": "82M",
+            "memory_4bit": "~1GB",
+            "quality": "Medium",
+            "speed": "Very Fast",
+            "description": "Fast baseline, good for testing",
+        },
+        "dialogpt-small": {
+            "model_id": "microsoft/DialoGPT-small",
+            "size": "117M",
+            "memory_4bit": "~1GB",
+            "quality": "Medium",
+            "speed": "Fast",
+            "description": "Conversational style, good for reviews",
+        },
+    }
+
+
+class LegacyLocalYelpLLMGenerator:
+    """
+    Legacy Local LLM generator optimized for RTX 4060 hardware constraints.
 
     Uses 4-bit quantization to fit models within 8GB VRAM limit.
     """

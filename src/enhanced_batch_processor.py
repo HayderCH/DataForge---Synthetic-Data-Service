@@ -41,6 +41,109 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
+def generate_batch_reviews_optimized(
+    star_rating: int, count: int, batch_id: str, business_type: str = "restaurant"
+) -> List[Dict[str, Any]]:
+    """
+    Optimized synchronous function to generate a batch of reviews using GPU batching.
+    This function maintains a persistent model instance for maximum performance.
+    """
+    from src.yelp_local_llm_generator import OptimizedLocalYelpLLMGenerator
+    import torch
+
+    # Global model instance for persistence across calls
+    if not hasattr(generate_batch_reviews_optimized, "_generator"):
+        generate_batch_reviews_optimized._generator = OptimizedLocalYelpLLMGenerator(
+            model_name="microsoft/phi-2", enable_caching=True
+        )
+
+    generator = generate_batch_reviews_optimized._generator
+    reviews = []
+
+    try:
+        # Create prompts for all reviews in this batch
+        prompts = []
+        for _ in range(count):
+            # Create prompt using the same logic as the original
+            star_descriptors = {
+                1: "terrible, awful, horrible experience with major problems",
+                2: "poor, disappointing experience with significant issues",
+                3: "mediocre, average experience with some good and bad aspects",
+                4: "good, positive experience with minor issues",
+                5: "excellent, amazing, outstanding experience with everything perfect",
+            }
+
+            business_contexts = {
+                "restaurant": "a restaurant meal including food quality, service, atmosphere, and value",
+                "bar": "a bar or pub experience including drinks, service, atmosphere, and crowd",
+                "cafe": "a cafe experience including coffee/tea, pastries, service, and ambiance",
+                "hotel": "a hotel stay including room quality, service, amenities, and overall experience",
+                "retail": "a shopping experience including products, service, store atmosphere, and value",
+            }
+
+            business_context = business_contexts.get(
+                business_type, "a business experience"
+            )
+
+            prompt = f"""Write a realistic {star_rating}-star Yelp review for {business_context}.
+
+The review should be:
+- Authentic customer language ({star_descriptors[star_rating]})
+- 2-4 sentences long
+- Specific details about the experience
+- Natural writing style
+
+Review:"""
+
+            prompts.append(prompt)
+
+        # Generate all reviews in one GPU batch operation
+        logger.info(
+            f"🚀 GPU batching {count} {star_rating}-star reviews for {business_type}"
+        )
+
+        start_time = time.time()
+        generated_texts = generator.generate_batch_gpu(
+            prompts=prompts,
+            max_new_tokens=120,
+            batch_size=None,  # Use dynamic batch sizing
+        )
+        generation_time = time.time() - start_time
+
+        logger.info(
+            f"⚡ Generated {count} reviews in {generation_time:.2f}s "
+            f"({count/generation_time:.2f} reviews/sec)"
+        )
+
+        # Convert to expected format
+        for i, review_text in enumerate(generated_texts):
+            reviews.append(
+                {
+                    "stars": star_rating,
+                    "text": review_text,
+                    "business_type": business_type,
+                    "generated_at": datetime.now().isoformat(),
+                    "batch_id": batch_id,
+                    "generator": "llm_phi2_optimized",
+                    "model": "microsoft/phi-2",
+                    "generation_time": generation_time / count,  # Per-review time
+                }
+            )
+
+        logger.info(f"✅ GPU batched {len(reviews)} {star_rating}-star reviews")
+
+    except Exception as e:
+        logger.warning(f"GPU batch generation failed for {star_rating} stars: {e}")
+        # Fallback to original function
+        return generate_batch_reviews_sync(star_rating, count, batch_id)
+
+    # Memory cleanup (less aggressive since we're caching)
+    if torch.cuda.is_available() and len(reviews) % 10 == 0:  # Clean every 10 batches
+        torch.cuda.empty_cache()
+
+    return reviews
+
+
 def generate_batch_reviews_sync(
     star_rating: int, count: int, batch_id: str
 ) -> List[Dict[str, Any]]:
@@ -755,13 +858,14 @@ class EnhancedBatchProcessor:
             if count > 0:
                 logger.info(f"Generating {count} {star_rating}-star reviews")
 
-                # Use the synchronous batch generation function
+                # Use the optimized GPU batching function
                 batch_reviews = await asyncio.get_running_loop().run_in_executor(
                     self.process_pool,
-                    generate_batch_reviews_sync,
+                    generate_batch_reviews_optimized,
                     star_rating,
                     count,
                     f"api_batch_{int(time.time())}",
+                    business_type,
                 )
 
                 # Convert to API format
